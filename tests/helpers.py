@@ -1,5 +1,7 @@
 """A fake computer with its own home folder, for running synkdb against the test server."""
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -12,17 +14,29 @@ import b2_server
 import dav_server
 
 SCRIPT = Path(__file__).resolve().parent.parent / "synkdb"
-AGE_HEADER = b"age-encryption.org/v1\n"
+BACKUP_PASSWORD = "six random words go right here"
+AGE_HEADER = b"age-encryption.org/v1\n" + BACKUP_PASSWORD.encode() + b"\n"    # the stand-in's
 STUB = """#!/bin/sh
-case "$*" in *"$TEST_B2_KEY_ID"*) TEST_PASSWORD_FILE="$TEST_B2_KEY_FILE" ;; esac
+case "$*" in *"$TEST_B2_KEY_ID"*) TEST_PASSWORD_FILE="$TEST_B2_KEY_FILE" ;;
+  *"backup password"*) TEST_PASSWORD_FILE="$TEST_BACKUP_FILE" ;; esac
+ask() { printf "$1: " >/dev/tty; read -r answer </dev/tty; }
 case "$(basename "$0") $1" in
   "secret-tool store") cat > "$TEST_PASSWORD_FILE" ;;
   "secret-tool lookup"|"security find-generic-password") cat "$TEST_PASSWORD_FILE" ;;
   "security add-generic-password") ;;
-  "age --encrypt") echo "age-encryption.org/v1"; cat ;;
+  "age -p") ask Enter; ask Confirm; echo "age-encryption.org/v1"; echo "$answer"; cat ;;
+  "age -d") ask Enter; read -r _; read -r right; [ "$answer" = "$right" ] || exit 1; cat ;;
   *) for last; do :; done; echo "$*" >> "$TEST_NOTES_FILE" ;;
 esac
 """
+
+
+def load_script():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("synkdb", str(SCRIPT))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("synkdb", loader))
+    loader.exec_module(module)
+    return module
 
 
 def fake_vault(text):
@@ -43,6 +57,7 @@ class Computer:
         self.password = self.home / "password"
         self.password.write_text(dav_server.PASSWORD)
         self.b2_key = self.home / "b2-key"
+        self.backup_password = self.home / "backup-password"
         self.notes_file = self.home / "notes"
         bin_dir = self.home / "bin"
         bin_dir.mkdir()
@@ -54,6 +69,7 @@ class Computer:
                     "TEST_PASSWORD_FILE": str(self.password),
                     "TEST_B2_KEY_ID": b2_server.KEY_ID,
                     "TEST_B2_KEY_FILE": str(self.b2_key),
+                    "TEST_BACKUP_FILE": str(self.backup_password),
                     "TEST_NOTES_FILE": str(self.notes_file),
                     "SYNKDB_SETTLE": "0", "QT_QPA_PLATFORM": "offscreen"}
         self.configure(url=server.url)

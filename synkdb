@@ -19,7 +19,8 @@ Rules:
   * A vault is missing on one side: nothing is deleted or put back, and you get
     a notification. Deletions are never synced.
   * Whatever a sync is about to replace is first saved in the backups folder.
-  * Backblaze only ever receives copies, encrypted with `age`. Nothing is read back.
+  * Backblaze only ever receives copies, locked with a second password by `age`.
+    Nothing is read back.
 
 Optional settings, in ~/.config/synkdb/config.json:
   "backup_dir": "~/some/folder"     default ~/.local/state/synkdb/backups
@@ -36,11 +37,15 @@ import http.client
 import json
 import os
 import platform
+import pty
+import select
 import shutil
 import ssl
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -61,6 +66,8 @@ DEFAULT_URL = "https://app.koofr.net/dav/Koofr"
 DEFAULT_FOLDER = "archives/vaults"
 B2_URL = os.environ.get("SYNKDB_B2_URL", "https://api.backblazeb2.com")
 SERVICE = "synkdb"
+BACKUP_ACCOUNT = "backup password"     # its name in the keyring
+MIN_PASSWORD = 16
 LABEL = "synkdb"
 MAC = platform.system() == "Darwin"
 
@@ -416,37 +423,64 @@ class B2:
 
 
 def b2_settings(cfg):
-    """(key ID, age public key), or None if Backblaze is not used."""
+    """(key ID, time it was set up), or None if Backblaze is not used."""
     b2 = cfg.get("b2")
     if b2 is None:
         return None
     if not isinstance(b2, dict) or not all(isinstance(b2.get(k), str) and b2[k]
-                                           for k in ("key_id", "recipient")):
+                                           for k in ("key_id", "since")):
         raise Problem(f"the b2 part of {CONFIG} is incomplete; run `synkdb backblaze`")
-    return b2["key_id"], b2["recipient"]
+    return b2["key_id"], b2["since"]
 
 
-def encrypt(data, recipient):
-    if not recipient.startswith("age1"):            # also keeps it from being read as an option
-        raise Problem("the age public key must start with age1")
+def age(option, data, password, prompts):
+    """Run age on data. It only takes a password from a terminal, so give it a private one."""
+    ours, theirs = pty.openpty()
+
+    def use_terminal():
+        fcntl.ioctl(theirs, termios.TIOCSCTTY, 0)
+
+    result, asked, answered = [], b"", 0
     try:
-        out = subprocess.run(["age", "--encrypt", "--recipient", recipient], input=data,
-                             capture_output=True, timeout=60)
-    except FileNotFoundError:
-        raise Problem("age is not installed; see the README")
-    except subprocess.TimeoutExpired:
-        raise Problem("age did not finish")
-    if out.returncode or not out.stdout.startswith(b"age-encryption.org/v1\n"):
-        error = out.stderr.decode(errors="replace")
-        if recipient.startswith("age1pq1") and ("age-plugin-pq" in error or "unknown" in error):
-            raise Problem("this version of age needs age-plugin-pq for post-quantum keys; "
-                          "see the README")
-        raise Problem(f"age could not encrypt: {(error.strip().splitlines() or ['no output'])[0]}")
-    return out.stdout
+        try:
+            process = subprocess.Popen(["age", option], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True, preexec_fn=use_terminal)
+        except FileNotFoundError:
+            raise Problem("age is not installed; see the README")
+        worker = threading.Thread(target=lambda: result.append(process.communicate(data)))
+        worker.start()
+        end = time.monotonic() + 60
+        while worker.is_alive() and time.monotonic() < end:
+            if select.select([ours], [], [], 0.05)[0]:
+                asked += os.read(ours, 4096)
+                while answered < min(prompts, asked.count(b": ")):
+                    os.write(ours, password.encode() + b"\n")
+                    answered += 1
+        if worker.is_alive():
+            process.kill()
+            worker.join()
+            raise Problem("age did not finish")
+    finally:
+        os.close(ours)
+        os.close(theirs)
+    out, error = result[0]
+    if process.returncode:
+        lines = error.decode(errors="replace").strip().splitlines() or ["no reason given"]
+        raise Problem(f"age failed: {lines[0]}")
+    return out
+
+
+def lock(data, password):
+    """Encrypt with the backup password, and prove that the password opens it again."""
+    locked = age("-p", data, password, 2)
+    if not locked.startswith(b"age-encryption.org/v1\n") or age("-d", locked, password, 1) != data:
+        raise Problem("the encrypted copy could not be opened again, so it was not uploaded")
+    return locked
 
 
 def b2_mark(digest, settings):
-    """Recorded after an upload; a new key or bucket makes everything upload again."""
+    """Recorded after an upload; running `synkdb backblaze` again makes everything upload again."""
     return sha("|".join((digest, *settings)).encode())
 
 
@@ -466,9 +500,9 @@ def b2_pass(cfg, state):
             mark = b2_mark(sha(data), settings)
             if state["b2"].get(key) == mark or check_vault(data):
                 continue                            # the sync reports damaged vaults
-            sealed = encrypt(data, settings[1])
+            locked_copy = lock(data, read_password(BACKUP_ACCOUNT, "synkdb backblaze"))
             b2 = b2 or B2(settings[0], read_password(settings[0], "synkdb backblaze"))
-            b2.put(unicodedata.normalize("NFC", name) + ".age", sealed)
+            b2.put(unicodedata.normalize("NFC", name) + ".age", locked_copy)
             state["b2"][key] = mark
             save_state(state)
             log(f"{name}: backed up to Backblaze")
@@ -933,16 +967,9 @@ def cmd_backblaze(off):
         return
     old = cfg.get("b2") if isinstance(cfg.get("b2"), dict) else {}
 
-    def ask(question, default):
-        shown = default if len(default) < 40 else default[:20] + "..."
-        return input(f"{question} [{shown}]: " if default else f"{question}: ").strip() or default
-
-    recipient = ask("age public key (age1...)", old.get("recipient", ""))
-    if recipient.upper().startswith("AGE-SECRET-KEY"):
-        raise Problem("that is the private key, which must not be on this computer; "
-                      "paste the public one, which starts with age1")
-    encrypt(b"test", recipient)
-    key_id = ask("Backblaze keyID", old.get("key_id", ""))
+    default = old.get("key_id", "")
+    key_id = input(f"Backblaze keyID [{default}]: " if default else "Backblaze keyID: ").strip()
+    key_id = key_id or default
     if not key_id:
         raise Problem("a Backblaze keyID is needed")
     store_password(key_id, "Backblaze", "applicationKey")
@@ -951,7 +978,20 @@ def cmd_backblaze(off):
         b2.upload_target()
     except Offline as e:
         raise Problem(f"could not reach Backblaze: {e}")
-    cfg["b2"] = {"key_id": key_id, "recipient": recipient}
+    print("Now the backup password. You need it to open a backup, so also keep it on paper.\n"
+          "Use about six random words, not your master password, and the same on each computer.")
+    if cfg.pop("b2", None):                         # off until the new password is checked
+        write_atomic(CONFIG, json.dumps(cfg, indent=2).encode())
+        print("Backups are off until this is finished.")
+    store_password(BACKUP_ACCOUNT, "Backblaze", "backup password")
+    saved = read_password(BACKUP_ACCOUNT, "synkdb backblaze")
+    if getpass.getpass("Type the backup password again: ").strip() != saved:
+        raise Problem("that is not what the keyring saved; use only plain letters, digits and "
+                      "punctuation, and try again")
+    if len(saved) < MIN_PASSWORD or not (saved.isascii() and saved.isprintable()):
+        raise Problem(f"the backup password needs at least {MIN_PASSWORD} plain characters")
+    lock(b"test", saved)
+    cfg["b2"] = {"key_id": key_id, "since": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     write_atomic(CONFIG, json.dumps(cfg, indent=2).encode())
     print(f"Backups will go to the bucket {b2.bucket_name or b2.bucket} from the next sync on.")
     if "deleteFiles" in b2.capabilities:

@@ -1,27 +1,16 @@
-import importlib.machinery
-import importlib.util
 import json
 import os
 import platform
 import shutil
 import ssl
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import SCRIPT, SyncTest, fake_vault
+from helpers import SyncTest, fake_vault, load_script
 
 NAME = "Work vault é.kdbx"
-
-
-def load_script():
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("synkdb", str(SCRIPT))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("synkdb", loader))
-    loader.exec_module(module)
-    return module
 
 
 class Syncing(SyncTest):

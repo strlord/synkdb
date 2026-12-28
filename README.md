@@ -55,42 +55,35 @@ alongside synkdb, because it leaves a different file on each side, which looks l
 
 ## Backblaze backups (optional)
 
-Every changed vault is encrypted with [age](https://age-encryption.org) and uploaded to Backblaze.
-This only goes one way: synkdb never reads anything back from there. Your computers hold only the
-public key, so they can't open the backups either. Vault names stay readable.
+Every changed vault is locked with a second password, the backup password, and uploaded to
+Backblaze. [age](https://age-encryption.org) does the locking. It is separate from KeePassXC, so a
+flaw in one still leaves the other. This only goes one way: synkdb never reads anything back from
+Backblaze. Vault names stay readable. The copies on Koofr stay normal vaults, which phone apps can
+open.
 
 1. **Install age:** `sudo dnf install age`, `sudo apt install age` or `brew install age`.
-2. **Make a key pair,** once:
-
-   | Made on | Command |
-   |---|---|
-   | macOS | `age-keygen -o synkdb-key.txt` |
-   | Fedora | `age-keygen -pq -o synkdb-key.txt` |
-
-   This makes a post-quantum key. To use one for backups from Debian 13, its age also needs
-   `age-plugin-pq`: copy that file from the
-   [age download](https://github.com/FiloSottile/age/releases) (1.3.2 or newer) to
-   `/usr/local/bin`. To avoid that, run `age-keygen -o synkdb-key.txt` on Debian 13 instead. That makes an older kind of key, which works everywhere but isn't post-quantum.
-3. **Put `synkdb-key.txt` somewhere safe,** such as a USB stick and a paper copy, and delete it from
-   the computer. Without it the backups can't be opened, so don't keep it only inside a vault.
+2. **Choose a backup password** of about six random words, different from your master password.
+   `keepassxc-cli diceware --words 6` makes one.
+3. **Write it on paper,** with your Backblaze login and two-factor recovery codes. Don't keep these
+   only inside a vault, or you can't get to the backup when you need it.
 4. **Make a private bucket** on Backblaze that keeps all versions. Turn on Object Lock with a
    default retention if you want old versions protected even from someone with your Backblaze key.
 5. **Make an application key** limited to that bucket. With Backblaze's
    [command-line tool](https://github.com/Backblaze/B2_Command_Line_Tool) you can make one that
    can't delete anything: `b2 key create --bucket BUCKET synkdb writeFiles`
 6. **Turn it on,** on one or two computers that are used often: `synkdb backblaze`. It asks for the
-   age public key, the keyID and the applicationKey. `synkdb backblaze off` turns it off again.
+   keyID, the applicationKey and the backup password. `synkdb backblaze off` turns it off again.
 
-Koofr brings every change to those computers, so the others don't need Backblaze, age or its keys.
-Each computer with it on uploads its own copy, so with two you see every change twice.
+Koofr brings every change to those computers, so the others don't need Backblaze or age. Each
+computer with it on uploads its own copy, so with two you see every change twice.
 
-**Restoring:** download the `.age` file from the Backblaze website, then run:
+**Restoring:** sign in to Backblaze and download the `.age` file. This asks for the backup password:
 
 ```bash
-age -d -i synkdb-key.txt -o Work.kdbx Work.kdbx.age
+age -d -o Work.kdbx Work.kdbx.age
 ```
 
-Try this once after turning it on.
+Then open `Work.kdbx` with your master password. Try this once after turning it on.
 
 ## Optional settings
 
@@ -110,8 +103,8 @@ Before a sync replaces a file, the old version goes to the backup folder
 - **Connection:** HTTPS with TLS 1.3 or newer, with the certificate checked. Redirects are not
   followed. With OpenSSL 3.5 or newer, post-quantum key exchange is used when the server supports
   it. Plain HTTP is only accepted for a test server on the same computer.
-- **App password and Backblaze key:** kept in the desktop keyring (Linux) or login Keychain
-  (macOS), never in a file.
+- **App password, Backblaze key and backup password:** kept in the desktop keyring (Linux) or
+  login Keychain (macOS), never in a file.
 - **Limits:** if two computers upload within about a second of each other, the later one wins. The
   other version stays in that computer's vault or backups.
 

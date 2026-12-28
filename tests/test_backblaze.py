@@ -1,16 +1,17 @@
 """Encrypted backups to a fake Backblaze. The last class uses the real age program."""
 import json
+import os
 import platform
 import shutil
-import subprocess
 import unicodedata
 import unittest
+from unittest import mock
 
 import b2_server
-from helpers import AGE_HEADER, SyncTest, fake_vault
+from helpers import AGE_HEADER, BACKUP_PASSWORD, SyncTest, fake_vault, load_script
 
 NAME = "Work vault é.kdbx"
-AGE, KEYGEN = shutil.which("age"), shutil.which("age-keygen")
+AGE = shutil.which("age")
 
 
 class B2Test(SyncTest):
@@ -20,10 +21,11 @@ class B2Test(SyncTest):
         self.addCleanup(lambda: self.b2.stop())
         self.a.env["SYNKDB_B2_URL"] = self.b2.url
         self.a.b2_key.write_text(b2_server.KEY)
+        self.a.backup_password.write_text(BACKUP_PASSWORD)
         self.va = self.a.vaults / NAME
 
-    def turn_on(self, recipient="age1test"):
-        self.a.configure(b2={"key_id": b2_server.KEY_ID, "recipient": recipient})
+    def turn_on(self, since="now"):
+        self.a.configure(b2={"key_id": b2_server.KEY_ID, "since": since})
 
     def save(self, text):
         self.va.write_bytes(fake_vault(text))
@@ -89,12 +91,25 @@ class Backups(B2Test):
         self.a.sync()
         self.assertEqual(self.b2.uploads, [])
 
-    def test_nothing_is_sent_when_encryption_fails(self):
-        (self.a.home / "bin/age").write_text("#!/bin/sh\ncat\nexit 1\n")
-        self.assertIn("could not encrypt", self.save("one"))
-        (self.a.home / "bin/age").write_text("#!/bin/sh\ncat\n")
-        self.assertIn("could not encrypt", self.a.sync())
+    def test_nothing_is_sent_unless_the_copy_opens_again(self):
+        for script, expected in (("exit 1", "age failed"), ("cat", "not be opened again"),
+                                 ('echo "age-encryption.org/v1"; cat', "not be opened again")):
+            with self.subTest(script):
+                (self.a.home / "bin/age").write_text(f"#!/bin/sh\n{script}\n")
+                self.assertIn(expected, self.save("one"))
         self.assertEqual(self.b2.requests, 0)
+
+    def test_missing_age_is_explained(self):
+        synkdb = load_script()
+        with mock.patch.dict(os.environ, PATH=str(self.a.vaults)):
+            with self.assertRaisesRegex(synkdb.Problem, "age is not installed"):
+                synkdb.lock(b"x", BACKUP_PASSWORD)
+
+    def test_setting_it_up_again_uploads_again(self):
+        self.save("one")
+        self.turn_on("later")
+        self.a.sync()
+        self.assertEqual(len(self.b2.uploads), 2)
 
     def test_wide_keys_are_refused(self):
         self.b2.buckets = None
@@ -110,16 +125,22 @@ class Backups(B2Test):
 
 
 class Command(B2Test):
-    def answer(self, *lines):
+    def answer(self, key=b2_server.KEY, password=BACKUP_PASSWORD, again=None):
+        lines = [b2_server.KEY_ID, key, password, again or password]
+        if platform.system() == "Darwin":           # there, `security` asks for secrets itself
+            lines = [b2_server.KEY_ID, again or password]
+            self.a.b2_key.write_text(key)
+            self.a.backup_password.write_text(password)
         return self.a.run("backblaze", typed="".join(line + "\n" for line in lines))
 
     def test_turning_on_and_off(self):
-        if platform.system() != "Darwin":         # there, `security` asks for the key itself
-            self.a.b2_key.unlink()
-        self.assertEqual(self.answer("age1test", b2_server.KEY_ID, b2_server.KEY), 0, self.a.out)
+        self.a.b2_key.unlink()
+        self.a.backup_password.unlink()
+        self.assertEqual(self.answer(), 0, self.a.out)
         self.assertIn("vault-backups", self.a.out)
         self.assertNotIn("can also delete", self.a.out)
-        self.assertNotIn(b2_server.KEY, self.a.config.read_text())
+        for secret in (b2_server.KEY, BACKUP_PASSWORD):
+            self.assertNotIn(secret, self.a.config.read_text())
         self.save("one")
         self.assertEqual(len(self.b2.uploads), 1)
         self.assertEqual(self.a.run("backblaze", "off"), 0)
@@ -128,44 +149,44 @@ class Command(B2Test):
 
     def test_key_that_can_delete_gets_a_warning(self):
         self.b2.capabilities = ["writeFiles", "deleteFiles"]
-        self.assertEqual(self.answer("age1test", b2_server.KEY_ID, b2_server.KEY), 0, self.a.out)
+        self.assertEqual(self.answer(), 0, self.a.out)
         self.assertIn("can also delete", self.a.out)
 
     def test_mistakes_leave_the_settings_alone(self):
-        for lines, expected in ((("AGE-SECRET-KEY-1ABC",), "private key"),
-                                (("-o",), "must start with age1"),
-                                (("age1test", b2_server.KEY_ID, "wrong"), "refused the key")):
+        for answers, expected in (({"key": "wrong"}, "refused the key"),
+                                  ({"again": "a typing mistake here"}, "the keyring saved"),
+                                  ({"password": "too short"}, "at least 16"),
+                                  ({"password": "sechs zufällige Wörter"}, "plain characters")):
             with self.subTest(expected):
-                if len(lines) == 3:
-                    self.a.b2_key.write_text("wrong")
-                self.assertEqual(self.answer(*lines), 1)
+                self.assertEqual(self.answer(**answers), 1)
                 self.assertIn(expected, self.a.out)
                 self.assertNotIn("b2", json.loads(self.a.config.read_text()))
 
+    def test_mistyped_new_password_is_never_used(self):
+        self.turn_on()
+        self.assertEqual(self.answer(password="a new one with a typo", again="a new one"), 1)
+        self.save("one")
+        self.assertEqual(self.b2.uploads, [])
+        self.assertEqual(self.answer(password="a new one without typos"), 0, self.a.out)
+        self.a.sync()
+        self.assertIn(b"a new one without typos", self.b2.uploads[0][1])
 
-@unittest.skipUnless(AGE and KEYGEN, "needs age")
+
+@unittest.skipUnless(AGE, "needs age")
 class RealAge(B2Test):
     def setUp(self):
         super().setUp()
         (self.a.home / "bin/age").unlink()          # the stand-in
-        self.identity = self.a.home / "key.txt"
-        subprocess.run([KEYGEN, "-o", self.identity], check=True, capture_output=True)
-        self.recipient = subprocess.run([KEYGEN, "-y", self.identity], check=True,
-                                        capture_output=True, text=True).stdout.strip()
+        self.turn_on()
 
     def test_backup_can_be_restored(self):
-        self.turn_on(self.recipient)
         self.save("one")
-        [(_, sealed)] = self.b2.uploads
-        self.assertNotIn(b"one", sealed)
-        opened = subprocess.run([AGE, "-d", "-i", self.identity], input=sealed,
-                                capture_output=True, check=True).stdout
-        self.assertEqual(opened, fake_vault("one"))
-
-    def test_bad_public_key(self):
-        self.turn_on("age1nonsense")
-        self.assertIn("could not encrypt", self.save("one"))
-        self.assertEqual(self.b2.requests, 0)
+        [(_, locked)] = self.b2.uploads
+        self.assertNotIn(b"one", locked)
+        synkdb = load_script()
+        self.assertEqual(synkdb.age("-d", locked, BACKUP_PASSWORD, 1), fake_vault("one"))
+        with self.assertRaisesRegex(synkdb.Problem, "age failed"):
+            synkdb.age("-d", locked, "the wrong password", 1)
 
 
 if __name__ == "__main__":
