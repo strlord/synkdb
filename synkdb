@@ -1,0 +1,779 @@
+#!/usr/bin/env python3
+"""synkdb: keep the KeePass vaults in ~/vaults in step with Koofr.
+
+  synkdb setup [--no-service]   ask for the settings, test them, install the background job
+  synkdb sync                   sync now (this is what the background job runs)
+  synkdb status                 show how each vault compares with Koofr; changes nothing
+  synkdb merge NAME [-- ARGS]   merge a vault that changed on both sides
+                                (ARGS go to `keepassxc-cli merge`, e.g. --key-file)
+  synkdb forget NAME            forget a vault's history, so a missing copy is put back
+  synkdb uninstall              remove the background job (vaults stay)
+
+Rules:
+  * One side changed since the last sync: it is copied to the other side.
+  * Both sides changed: nothing is touched, and you get a notification.
+  * A vault is missing on one side: nothing is deleted or put back, and you get
+    a notification. Deletions are never synced.
+  * Whatever a sync is about to replace is first saved in the backups folder.
+
+Optional settings, in ~/.config/synkdb/config.json:
+  "backup_dir": "~/some/folder"     default ~/.local/state/synkdb/backups
+  "keep_backups": 30                how many to keep for each vault
+
+Python standard library only. Linux and macOS.
+"""
+import base64
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import http.client
+import json
+import os
+import platform
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.parse
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HOME = Path.home()
+VAULTS = Path(os.environ.get("SYNKDB_DIR", HOME / "vaults"))
+CONFIG = Path(os.environ.get("SYNKDB_CONFIG", HOME / ".config/synkdb/config.json"))
+STATE_DIR = Path(os.environ.get("SYNKDB_STATE", HOME / ".local/state/synkdb"))
+STATE = STATE_DIR / "state.json"
+DEFAULT_BACKUPS = STATE_DIR / "backups"
+DEFAULT_KEEP = 30       # backups kept per vault
+POLL_SECONDS = 300      # how often Koofr is checked
+SETTLE_SECONDS = float(os.environ.get("SYNKDB_SETTLE", 2))   # let a save finish first
+TIMEOUT = 30
+DEFAULT_URL = "https://app.koofr.net/dav/Koofr"
+DEFAULT_FOLDER = "archives/vaults"
+SERVICE = "synkdb"
+LABEL = "synkdb"
+MAC = platform.system() == "Darwin"
+
+
+class Problem(Exception):
+    """Something the user has to look at."""
+
+
+class Offline(Exception):
+    """Koofr can't be reached right now; the next run tries again."""
+
+
+def log(message):
+    print(message, flush=True)
+
+
+# --- files -----------------------------------------------------------------
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def key_of(name):
+    """Koofr and macOS ignore case, so names are compared without it."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def is_vault_name(name):
+    return name.lower().endswith(".kdbx") and not name.startswith(".") and "/" not in name
+
+
+def write_atomic(path, data):
+    """Write a private file so that readers see the old or the new one, never half."""
+    path = path.resolve()                           # keep a symlinked vault a symlink
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".synkdb-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+def check_vault(data):
+    """Return None if data is a complete KeePass file, else say what is wrong.
+
+    No password is needed. This walks the whole file, which catches one that was
+    cut off part-way. Only the KDBX 4 format allows that, so older ones are refused.
+    """
+    if data[:8] != bytes.fromhex("03d9a29a67fb4bb5"):
+        return "not a KeePass file"
+    if len(data) < 12:
+        return "cut off"
+    if int.from_bytes(data[10:12], "little") != 4:
+        return "not in the KDBX 4 format; change it in KeePassXC's database security settings"
+    pos = 12
+    while True:                                     # header fields
+        if pos + 5 > len(data):
+            return "cut off"
+        field = data[pos]
+        pos += 5 + int.from_bytes(data[pos + 1:pos + 5], "little")
+        if field == 0:
+            break
+    if pos + 64 > len(data):
+        return "cut off"
+    if hashlib.sha256(data[:pos]).digest() != data[pos:pos + 32]:
+        return "damaged header"
+    pos += 64                                       # header hash + HMAC
+    while True:                                     # data blocks: HMAC, length, data
+        if pos + 36 > len(data):
+            return "cut off"
+        size = int.from_bytes(data[pos + 32:pos + 36], "little")
+        pos += 36 + size
+        if size == 0:
+            return None
+
+
+def local_vaults():
+    if not VAULTS.is_dir():
+        raise Problem(f"{VAULTS} does not exist")
+    return by_key(p.name for p in VAULTS.iterdir() if is_vault_name(p.name) and p.is_file())
+
+
+def by_key(names):
+    found = {}
+    for name in sorted(names):
+        key = key_of(name)
+        if key in found:
+            raise Problem(f"{found[key]} and {name} differ only in upper/lower case; rename one")
+        found[key] = name
+    return found
+
+
+def backup(name, data, side):
+    root, keep = backup_settings(load_config())
+    folder = root / key_of(name)
+    folder.mkdir(parents=True, exist_ok=True)
+    digest = sha(data)[:12]
+    if any(digest in p.name for p in folder.iterdir()):
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    write_atomic(folder / f"{stamp}-{time.time_ns() % 10**9:09d}-{side}-{digest}.kdbx", data)
+    for old in sorted(folder.glob("*.kdbx"))[:-keep]:
+        old.unlink()
+
+
+# --- settings --------------------------------------------------------------
+
+def load_config():
+    try:
+        cfg = json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        raise Problem("not set up yet; run `synkdb setup`")
+    except ValueError as e:
+        raise Problem(f"{CONFIG} is not valid JSON: {e}")
+    if not isinstance(cfg, dict) or not all(isinstance(cfg.get(k), str)
+                                            for k in ("url", "folder", "user")):
+        raise Problem(f"{CONFIG} is incomplete; run `synkdb setup`")
+    return cfg
+
+
+def backup_settings(cfg):
+    """(folder, number to keep per vault), using the optional overrides."""
+    value = cfg.get("backup_dir", str(DEFAULT_BACKUPS))
+    folder = Path(value).expanduser() if isinstance(value, str) and value else None
+    if folder is None or not folder.is_absolute():
+        raise Problem("backup_dir must be a full path, or start with ~/")
+    vaults = VAULTS.resolve()
+    if vaults == folder.resolve() or vaults in folder.resolve().parents:
+        raise Problem(f"backup_dir can't be {VAULTS} or a folder inside it")
+    keep = cfg.get("keep_backups", DEFAULT_KEEP)
+    if type(keep) is not int or keep < 1:
+        raise Problem("keep_backups must be a whole number, 1 or more")
+    return folder, keep
+
+
+# --- state -----------------------------------------------------------------
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {"vaults": {}, "notified": {}}
+
+
+def save_state(state):
+    write_atomic(STATE, json.dumps(state, indent=2).encode())
+
+
+@contextlib.contextmanager
+def locked(wait):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            log("another sync is running")
+            sys.exit(0)
+        yield
+
+
+# --- Koofr (WebDAV) --------------------------------------------------------
+
+def tls_context():
+    """TLS 1.3 only, with the certificate and host name checked.
+
+    OpenSSL 3.5 and newer prefer post-quantum key exchange (X25519MLKEM768) by
+    themselves and fall back to a classical one if the server lacks it.
+    """
+    if not ssl.HAS_TLSv1_3:
+        raise Problem(f"this Python ({sys.executable}) can't do TLS 1.3; "
+                      "on a Mac, run: brew install python")
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    return context
+
+
+class Dav:
+    def __init__(self, url, folder, user, password):
+        parts = urllib.parse.urlsplit(url)
+        local = parts.hostname in ("127.0.0.1", "localhost")
+        if parts.scheme != "https" and not local:
+            raise Problem("the WebDAV address must start with https://")
+        self.tls = tls_context() if parts.scheme == "https" else None
+        self.host, self.port = parts.hostname, parts.port
+        segments = [s for s in (parts.path + "/" + folder).split("/") if s]
+        self.base = "".join("/" + urllib.parse.quote(s) for s in segments) + "/"
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        self.auth = f"Basic {token}"
+
+    def request(self, method, name="", body=None, headers=None):
+        if self.tls:
+            conn = http.client.HTTPSConnection(self.host, self.port, timeout=TIMEOUT,
+                                               context=self.tls)
+        else:                                       # only a test server on this computer
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=TIMEOUT)
+        try:
+            conn.request(method, self.base + urllib.parse.quote(name), body=body,
+                         headers={"Authorization": self.auth, "User-Agent": "synkdb",
+                                  **(headers or {})})
+            response = conn.getresponse()
+            data = response.read()
+            status = response.status
+        except ssl.SSLCertVerificationError as e:
+            raise Problem(f"Koofr's certificate could not be verified: {e.verify_message}")
+        except ssl.SSLError as e:
+            if "PROTOCOL_VERSION" in (e.reason or ""):
+                raise Problem("Koofr did not offer TLS 1.3, so nothing was sent")
+            raise Offline(f"{method} {name or 'folder'}: {e}")
+        except (OSError, http.client.HTTPException) as e:
+            raise Offline(f"{method} {name or 'folder'}: {e or type(e).__name__}")
+        finally:
+            conn.close()
+        if status in (401, 403):
+            raise Problem("Koofr refused the login; run `synkdb setup` again")
+        if status == 429 or status >= 500:
+            raise Offline(f"Koofr answered {status}")
+        return status, data
+
+    def list(self):
+        """{key: (name, version)}; version is None if the server gives nothing usable."""
+        body = (b'<?xml version="1.0"?><propfind xmlns="DAV:"><prop><resourcetype/>'
+                b"<getetag/><getlastmodified/><getcontentlength/></prop></propfind>")
+        status, data = self.request("PROPFIND", "", body,
+                                    {"Depth": "1", "Content-Type": "application/xml"})
+        if status == 404:
+            raise Problem("the vaults folder was not found on Koofr")
+        if status != 207:
+            raise Problem(f"Koofr answered {status} when listing the vaults folder")
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError:
+            raise Offline("Koofr sent an unreadable folder listing")
+        versions = {}
+        for item in root.iter("{DAV:}response"):
+            path = urllib.parse.urlsplit(item.findtext("{DAV:}href", "")).path
+            name = urllib.parse.unquote(path.rstrip("/").rsplit("/", 1)[-1])
+            if item.find(".//{DAV:}collection") is not None or not is_vault_name(name):
+                continue
+            etag, modified, size = (item.findtext(f".//{{DAV:}}{p}") for p in
+                                    ("getetag", "getlastmodified", "getcontentlength"))
+            versions[name] = f"{etag}|{modified}|{size}" if etag or modified else None
+        return {k: (n, versions[n]) for k, n in by_key(versions).items()}
+
+    def get(self, name):
+        status, data = self.request("GET", name)
+        if status == 404:
+            return None
+        if status != 200:
+            raise Problem(f"Koofr answered {status} when downloading {name}")
+        return data
+
+    def put(self, name, data):
+        status, _ = self.request("PUT", name, data, {"Content-Type": "application/octet-stream"})
+        if status not in (200, 201, 204):
+            raise Problem(f"Koofr answered {status} when uploading {name}")
+
+
+# --- password store and notifications --------------------------------------
+
+def read_password(user):
+    cmd = (["security", "find-generic-password", "-s", SERVICE, "-a", user, "-w"] if MAC else
+           ["secret-tool", "lookup", "service", SERVICE, "account", user])
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        raise Problem(f"{cmd[0]} is not installed")
+    except subprocess.TimeoutExpired:
+        raise Problem("the keyring did not answer; is it unlocked?")
+    password = out.stdout.rstrip("\n")
+    if out.returncode or not password:
+        raise Problem("no app password in the keyring; run `synkdb setup`")
+    return password
+
+
+def store_password(user):
+    if MAC:
+        # `security` asks for it itself, so it never appears in the process list.
+        print("Paste the Koofr app password when asked (nothing is shown as you type).")
+        subprocess.run(["security", "add-generic-password", "-U", "-s", SERVICE, "-a", user,
+                        "-l", "synkdb (Koofr)", "-w"], check=True)
+        return
+    if not shutil.which("secret-tool"):
+        raise Problem("secret-tool is missing; on Fedora run: sudo dnf install libsecret")
+    password = getpass.getpass("Koofr app password: ").strip()
+    subprocess.run(["secret-tool", "store", "--label", "synkdb (Koofr)",
+                    "service", SERVICE, "account", user],
+                   input=password, text=True, check=True)
+
+
+def notify(message):
+    cmd = (["osascript", "-e", "on run argv", "-e",
+            "display notification (item 1 of argv) with title (item 2 of argv)",
+            "-e", "end run", message, "synkdb"] if MAC else
+           ["notify-send", "--app-name=synkdb", "--urgency=critical", "synkdb", message])
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(cmd, capture_output=True, timeout=15)
+
+
+def report(state, key, message, fingerprint=""):
+    """Log every time, but notify only once for the same problem."""
+    log(f"ATTENTION: {message}")
+    mark = sha(f"{message}|{fingerprint}".encode())
+    if state["notified"].get(key) != mark:
+        notify(message)
+        state["notified"][key] = mark
+
+
+# --- syncing ---------------------------------------------------------------
+
+def connect():
+    cfg = load_config()
+    backup_settings(cfg)                            # stop before syncing if they are wrong
+    return Dav(cfg["url"], cfg["folder"], cfg["user"], read_password(cfg["user"]))
+
+
+def upload(dav, name, data, replacing):
+    """Upload and read back. replacing = the Koofr copy we expect to replace (or None)."""
+    current = dav.get(name)
+    if (None if current is None else sha(current)) != replacing:
+        log(f"{name}: Koofr changed a moment ago; trying again on the next run")
+        return False
+    if current is not None:
+        backup(name, current, "koofr")
+    dav.put(name, data)
+    back = dav.get(name)
+    if back is None or sha(back) != sha(data):
+        raise Offline(f"{name}: the upload could not be confirmed")
+    return True
+
+
+def download(name, data, replacing):
+    path = VAULTS / name
+    current = path.read_bytes() if path.exists() else None
+    if (None if current is None else sha(current)) != replacing:
+        log(f"{name}: the local file changed a moment ago; trying again on the next run")
+        return False
+    if current is not None:
+        backup(name, current, "local")
+    write_atomic(path, data)
+    return True
+
+
+def sync_one(dav, state, key, local_name, remote_name, version):
+    vaults, name = state["vaults"], local_name or remote_name
+    known = vaults.get(key)
+    base = known["sha"] if known else None
+
+    def done(digest, seen=None):
+        vaults[key] = {"name": name, "sha": digest, "remote": seen}
+        state["notified"].pop(key, None)
+
+    if not local_name and not remote_name:
+        vaults.pop(key, None)
+        state["notified"].pop(key, None)
+        return
+    if known and not (local_name and remote_name):
+        where, other = ("this computer", "Koofr") if remote_name else ("Koofr", "this computer")
+        report(state, key, f"{name} is gone from {where} but still on {other}. To delete it, "
+                           f"delete it there too. To put it back, run: synkdb forget {name}")
+        return
+
+    local = (VAULTS / local_name).read_bytes() if local_name else None
+    if local is not None:
+        wrong = check_vault(local)
+        if wrong:
+            report(state, key, f"Not syncing {name}, because of the copy on this computer: {wrong}",
+                   sha(local))
+            return
+    local_sha = sha(local) if local is not None else None
+
+    if remote_name and known and version and known.get("remote") == version:
+        if local_sha == base:
+            state["notified"].pop(key, None)
+            return                                  # nothing changed on either side
+        remote, remote_sha = None, base             # upload() checks this again
+    elif remote_name:
+        remote = dav.get(remote_name)
+        if remote is None:
+            return                                  # vanished just now; look again next run
+        remote_sha = sha(remote)
+        wrong = check_vault(remote)
+        if wrong and known and known.get("uploading") == local_sha:
+            log(f"{name}: finishing an interrupted upload")
+            dav.put(remote_name, local)
+            back = dav.get(remote_name)
+            if back is None or sha(back) != local_sha:
+                raise Offline(f"{name}: the upload could not be confirmed")
+            done(local_sha)
+            return
+        if wrong:
+            report(state, key, f"Not syncing {name}, because of the copy on Koofr: {wrong}",
+                   remote_sha)
+            return
+    else:
+        remote, remote_sha = None, None
+
+    if local_sha == remote_sha:
+        done(local_sha, version)
+    elif local_sha is None or (known and local_sha == base):
+        if download(name, remote, local_sha):
+            log(f"{name}: downloaded from Koofr")
+            done(remote_sha, version)
+    elif remote_sha is None or (known and remote_sha == base):
+        vaults[key] = {**(known or {"name": name, "sha": None, "remote": None}),
+                       "uploading": local_sha}
+        save_state(state)                           # survives a crash during the upload
+        if upload(dav, remote_name or name, local, remote_sha):
+            log(f"{name}: uploaded to Koofr")
+            done(local_sha)                         # the next run learns Koofr's new version
+    else:
+        report(state, key, f"{name} changed both here and on Koofr. Nothing was overwritten. "
+                           f"In a terminal, run: synkdb merge {name}",
+               f"{local_sha}{remote_sha}")
+
+
+def fingerprints():
+    return {p.name: (p.stat().st_mtime_ns, p.stat().st_size)
+            for p in VAULTS.iterdir() if is_vault_name(p.name) and p.is_file()}
+
+
+def sync_pass(state):
+    dav = connect()
+    local, remote = local_vaults(), dav.list()
+    # An upload that never finished must not look like a vault deleted from Koofr.
+    for key, known in list(state["vaults"].items()):
+        if known["sha"] is None and key not in remote:
+            del state["vaults"][key]
+    for key in sorted(set(local) | set(remote) | set(state["vaults"])):
+        name, version = remote.get(key, (None, None))
+        try:
+            sync_one(dav, state, key, local.get(key), name, version)
+        except (Problem, OSError) as e:
+            report(state, key, str(e))
+        save_state(state)
+
+
+def cmd_sync():
+    with locked(wait=False):
+        time.sleep(SETTLE_SECONDS)
+        state = load_state()
+        try:
+            for _ in range(3):                      # catch saves made while we were busy
+                before = fingerprints() if VAULTS.is_dir() else {}
+                sync_pass(state)
+                if fingerprints() == before:
+                    break
+            state["notified"].pop("", None)
+        except Offline as e:
+            log(f"Koofr can't be reached, will try again: {e}")
+        except Problem as e:
+            report(state, "", str(e))
+        save_state(state)
+
+
+def cmd_status():
+    state = load_state()
+    dav = connect()
+    local, remote = local_vaults(), dav.list()
+    keys = sorted(set(local) | set(remote))
+    if not keys:
+        print("No vaults on either side.")
+    for key in keys:
+        name = local.get(key) or remote[key][0]
+        base = (state["vaults"].get(key) or {}).get("sha")
+        here = sha((VAULTS / local[key]).read_bytes()) if key in local else None
+        data = dav.get(remote[key][0]) if key in remote else None
+        there = sha(data) if data is not None else None
+        if here == there:
+            text = "in sync"
+        elif base is None and (here is None or there is None):
+            text = "new, will be copied to " + ("this computer" if here is None else "Koofr")
+        elif here is None or there is None:
+            text = "missing on " + ("this computer" if here is None else "Koofr")
+        elif base == there:
+            text = "changed here, will be uploaded"
+        elif base == here:
+            text = "changed on Koofr, will be downloaded"
+        else:
+            text = f"changed on both sides, run: synkdb merge {name}"
+        print(f"{name}: {text}")
+    print(f"Backups: {backup_settings(load_config())[0]}")
+
+
+# --- merging ---------------------------------------------------------------
+
+def keepassxc_cli():
+    app = "/Applications/KeePassXC.app/Contents/MacOS/keepassxc-cli"
+    found = shutil.which("keepassxc-cli") or (app if os.path.exists(app) else None)
+    if found:
+        return [found]
+    if shutil.which("flatpak"):
+        return ["flatpak", "run", "--command=keepassxc-cli", "org.keepassxc.KeePassXC"]
+    raise Problem("keepassxc-cli was not found; is KeePassXC installed?")
+
+
+def cmd_merge(name, extra):
+    with locked(wait=True):
+        state, dav, key = load_state(), connect(), key_of(name)
+        local, remote = local_vaults(), dav.list()
+        if key not in local or key not in remote:
+            raise Problem(f"{name} has to exist both here and on Koofr")
+        name, remote_name = local[key], remote[key][0]
+        path = VAULTS / name
+        ours, theirs = path.read_bytes(), dav.get(remote_name)
+        for side, data in (("this computer", ours), ("Koofr", theirs or b"")):
+            wrong = check_vault(data)
+            if wrong:
+                raise Problem(f"can't use the copy of {name} on {side}: {wrong}")
+        backup(name, ours, "local")
+        backup(name, theirs, "koofr")
+        if sha(ours) != sha(theirs):
+            print(f"Merging the Koofr copy of {name} into yours. "
+                  "Lock the vault in KeePassXC first if it is open.")
+            work = Path(tempfile.mkdtemp(dir=VAULTS, prefix=".synkdb-merge-"))
+            try:
+                mine, other = work / "local.kdbx", work / "koofr.kdbx"
+                write_atomic(mine, ours)
+                write_atomic(other, theirs)
+                # Same password for both copies unless the user passes other options.
+                args = extra or ["--same-credentials"]
+                if extra and not any(a.startswith(("--key-file-from", "--no-password-from",
+                                                   "--yubikey-from")) for a in extra):
+                    args = ["--same-credentials", *extra]
+                if subprocess.run([*keepassxc_cli(), "merge", *args, str(mine), str(other)]
+                                  ).returncode:
+                    raise Problem("the merge failed; nothing was changed")
+                merged = mine.read_bytes()
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+            if check_vault(merged):
+                raise Problem("the merged file could not be verified; nothing was changed")
+            if sha(path.read_bytes()) != sha(ours):
+                raise Problem(f"{name} was saved while merging; run the merge again")
+            write_atomic(path, merged)
+        else:
+            merged = ours
+        # The local file now contains everything from this Koofr copy.
+        state["vaults"][key] = {"name": name, "sha": sha(theirs), "remote": None}
+        state["notified"].pop(key, None)
+        save_state(state)
+        if sha(merged) != sha(theirs):
+            try:
+                sync_one(dav, state, key, name, remote_name, None)
+            finally:
+                save_state(state)
+        if state["vaults"][key]["sha"] == sha(merged):
+            print(f"{name}: merged and in sync.")
+        else:
+            print(f"{name}: merged here. Koofr changed again meanwhile; see `synkdb status`.")
+
+
+def cmd_forget(name):
+    with locked(wait=True):
+        state, key = load_state(), key_of(name)
+        if state["vaults"].pop(key, None) is None:
+            raise Problem(f"nothing is recorded for {name}")
+        state["notified"].pop(key, None)
+        save_state(state)
+        print(f"Forgot {name}. If one side lacks it, the next sync copies it back.")
+
+
+# --- background job --------------------------------------------------------
+
+BIN = HOME / ".local/bin/synkdb"
+UNITS = HOME / ".config/systemd/user"
+PLIST = HOME / "Library/LaunchAgents" / f"{LABEL}.plist"
+
+
+def unit_files():
+    watched = str(VAULTS).replace("%", "%%")
+    program = str(BIN).replace("%", "%%")
+    return {
+        "synkdb.service": f"""[Unit]
+Description=Sync KeePass vaults with Koofr
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart="{program}" sync
+TimeoutStartSec=15min
+""",
+        "synkdb.path": f"""[Unit]
+Description=Sync KeePass vaults when one changes
+
+[Path]
+PathChanged={watched}
+
+[Install]
+WantedBy=default.target
+""",
+        "synkdb.timer": f"""[Unit]
+Description=Check Koofr for changed KeePass vaults
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec={POLL_SECONDS}
+
+[Install]
+WantedBy=timers.target
+"""}
+
+
+def plist_bytes():
+    import plistlib
+    logfile = str(HOME / "Library/Logs/synkdb.log")
+    return plistlib.dumps({
+        "Label": LABEL,
+        "ProgramArguments": ["/usr/bin/env", "python3", str(BIN), "sync"],
+        "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
+        "WatchPaths": [str(VAULTS)],
+        "StartInterval": POLL_SECONDS,
+        "RunAtLoad": True,
+        "StandardOutPath": logfile,
+        "StandardErrorPath": logfile,
+    })
+
+
+def install_service():
+    if MAC:
+        write_atomic(PLIST, plist_bytes())
+        (HOME / "Library/Logs").mkdir(parents=True, exist_ok=True)
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+        time.sleep(1)
+        subprocess.run(["launchctl", "bootstrap", domain, str(PLIST)], check=True)
+        return
+    for name, text in unit_files().items():
+        write_atomic(UNITS / name, text.encode())
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "synkdb.path", "synkdb.timer"],
+                   check=True)
+    subprocess.run(["systemctl", "--user", "restart", "synkdb.path", "synkdb.timer"],
+                   check=True)
+    subprocess.run(["systemctl", "--user", "start", "synkdb.service"], check=True)
+
+
+def cmd_uninstall():
+    if MAC:
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"],
+                       capture_output=True)
+        PLIST.unlink(missing_ok=True)
+    else:
+        subprocess.run(["systemctl", "--user", "disable", "--now",
+                        "synkdb.path", "synkdb.timer"])
+        for name in unit_files():
+            (UNITS / name).unlink(missing_ok=True)
+        subprocess.run(["systemctl", "--user", "daemon-reload"])
+    print("Background job removed. Vaults, settings and backups are still there.")
+
+
+def cmd_setup(service):
+    old = load_config() if CONFIG.exists() else {}
+
+    def ask(question, default):
+        return input(f"{question} [{default}]: " if default else f"{question}: ").strip() or default
+
+    user = ask("Koofr email", old.get("user", ""))
+    if not user:
+        raise Problem("an email address is needed")
+    folder = ask("Vaults folder on Koofr", old.get("folder", DEFAULT_FOLDER)).strip("/")
+    if not folder:
+        raise Problem("a folder on Koofr is needed")
+    cfg = {**old,                                   # keeps the optional settings
+           "url": os.environ.get("SYNKDB_URL") or old.get("url", DEFAULT_URL),
+           "folder": folder, "user": user}
+    store_password(user)
+    try:
+        remote = Dav(cfg["url"], folder, user, read_password(user)).list()
+    except Offline as e:
+        raise Problem(f"could not reach Koofr: {e}")
+    if old and (old["url"], old["folder"], old["user"]) != (cfg["url"], folder, user):
+        STATE.unlink(missing_ok=True)               # history belongs to the old place
+    VAULTS.mkdir(mode=0o700, exist_ok=True)
+    write_atomic(CONFIG, json.dumps(cfg, indent=2).encode())
+    print("On Koofr:         ", ", ".join(n for n, _ in remote.values()) or "no vaults")
+    print("On this computer: ", ", ".join(local_vaults().values()) or "no vaults")
+    if not service:
+        print("Settings saved. Try `synkdb status`, then `synkdb sync`.")
+        return
+    if Path(__file__).resolve() != BIN.resolve():
+        write_atomic(BIN, Path(__file__).read_bytes())
+    BIN.chmod(0o755)
+    install_service()
+    print("Background job installed. Check it with: synkdb status")
+
+
+def main():
+    args = sys.argv[1:]
+    command, rest = (args[0], args[1:]) if args else ("help", [])
+    try:
+        if command == "setup" and rest in ([], ["--no-service"]):
+            cmd_setup(not rest)
+        elif command == "sync" and not rest:
+            cmd_sync()
+        elif command == "status" and not rest:
+            cmd_status()
+        elif command == "merge" and (len(rest) == 1 or rest[1:2] == ["--"]):
+            cmd_merge(rest[0], rest[2:])
+        elif command == "forget" and len(rest) == 1:
+            cmd_forget(rest[0])
+        elif command == "uninstall" and not rest:
+            cmd_uninstall()
+        else:
+            print(__doc__)
+            return 0 if command in ("help", "--help", "-h") else 2
+    except (Problem, Offline) as e:
+        print(f"synkdb: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())
