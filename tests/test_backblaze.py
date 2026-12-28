@@ -1,5 +1,6 @@
 """Encrypted backups to a fake Backblaze. The last class uses the real age program."""
 import json
+import platform
 import shutil
 import subprocess
 import unicodedata
@@ -113,7 +114,8 @@ class Command(B2Test):
         return self.a.run("backblaze", typed="".join(line + "\n" for line in lines))
 
     def test_turning_on_and_off(self):
-        self.a.b2_key.unlink()
+        if platform.system() != "Darwin":         # there, `security` asks for the key itself
+            self.a.b2_key.unlink()
         self.assertEqual(self.answer("age1test", b2_server.KEY_ID, b2_server.KEY), 0, self.a.out)
         self.assertIn("vault-backups", self.a.out)
         self.assertNotIn("can also delete", self.a.out)
