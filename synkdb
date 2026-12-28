@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Venky C
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """synkdb: keep the KeePass vaults in ~/vaults in step with Koofr.
 
   synkdb setup [--no-service]   ask for the settings, test them, install the background job
@@ -7,6 +10,7 @@
   synkdb merge NAME [-- ARGS]   merge a vault that changed on both sides
                                 (ARGS go to `keepassxc-cli merge`, e.g. --key-file)
   synkdb forget NAME            forget a vault's history, so a missing copy is put back
+  synkdb backblaze [off]        also keep encrypted backups on Backblaze B2, or stop
   synkdb uninstall              remove the background job (vaults stay)
 
 Rules:
@@ -15,12 +19,13 @@ Rules:
   * A vault is missing on one side: nothing is deleted or put back, and you get
     a notification. Deletions are never synced.
   * Whatever a sync is about to replace is first saved in the backups folder.
+  * Backblaze only ever receives copies, encrypted with `age`. Nothing is read back.
 
 Optional settings, in ~/.config/synkdb/config.json:
   "backup_dir": "~/some/folder"     default ~/.local/state/synkdb/backups
   "keep_backups": 30                how many to keep for each vault
 
-Python standard library only. Linux and macOS.
+Python standard library only, plus the `age` program for Backblaze. Linux and macOS.
 """
 import base64
 import contextlib
@@ -54,6 +59,7 @@ SETTLE_SECONDS = float(os.environ.get("SYNKDB_SETTLE", 2))   # let a save finish
 TIMEOUT = 30
 DEFAULT_URL = "https://app.koofr.net/dav/Koofr"
 DEFAULT_FOLDER = "archives/vaults"
+B2_URL = os.environ.get("SYNKDB_B2_URL", "https://api.backblazeb2.com")
 SERVICE = "synkdb"
 LABEL = "synkdb"
 MAC = platform.system() == "Darwin"
@@ -64,7 +70,7 @@ class Problem(Exception):
 
 
 class Offline(Exception):
-    """Koofr can't be reached right now; the next run tries again."""
+    """A server can't be reached right now; the next run tries again."""
 
 
 def log(message):
@@ -199,10 +205,19 @@ def backup_settings(cfg):
 # --- state -----------------------------------------------------------------
 
 def load_state():
+    state = {}
     try:
-        return json.loads(STATE.read_text())
+        state = json.loads(STATE.read_text())
+        if not isinstance(state, dict) or not all(isinstance(state.get(k), dict)
+                                                  for k in ("vaults", "notified")):
+            raise ValueError
     except FileNotFoundError:
-        return {"vaults": {}, "notified": {}}
+        state = {}
+    except ValueError:
+        # Safe: without history, copies that differ are a conflict and nothing is replaced.
+        log(f"{STATE} is damaged; starting again without history")
+        state = {}
+    return {"vaults": {}, "notified": {}, "b2": {}, **state}
 
 
 def save_state(state):
@@ -221,7 +236,7 @@ def locked(wait):
         yield
 
 
-# --- Koofr (WebDAV) --------------------------------------------------------
+# --- connections -----------------------------------------------------------
 
 def tls_context():
     """TLS 1.3 only, with the certificate and host name checked.
@@ -237,46 +252,61 @@ def tls_context():
     return context
 
 
+def split_url(url, what):
+    """Split an address, refusing plain HTTP except for a test server on this computer."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" and not (parts.scheme == "http" and
+                                        parts.hostname in ("127.0.0.1", "localhost")):
+        raise Problem(f"the {what} address must start with https://")
+    return parts
+
+
+def send(service, tls, parts, method, target, headers, body=None, what=""):
+    """One request, without following redirects. Returns (status, body)."""
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=TIMEOUT, context=tls)
+    else:
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=TIMEOUT)
+    try:
+        conn.request(method, target, body=body, headers={"User-Agent": "synkdb", **headers})
+        response = conn.getresponse()
+        data = response.read()
+        status = response.status
+    except ssl.SSLCertVerificationError as e:
+        raise Problem(f"{service}'s certificate could not be verified: {e.verify_message}")
+    except ssl.SSLError as e:
+        if "PROTOCOL_VERSION" in (e.reason or ""):
+            raise Problem(f"{service} did not offer TLS 1.3, so nothing was sent")
+        raise Offline(f"{method} {what}: {e}")
+    except (OSError, http.client.HTTPException) as e:
+        raise Offline(f"{method} {what}: {e or type(e).__name__}")
+    finally:
+        conn.close()
+    if status in (408, 429) or status >= 500:
+        raise Offline(f"{service} answered {status}")
+    return status, data
+
+
+def basic_auth(user, password):
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+# --- Koofr (WebDAV) --------------------------------------------------------
+
 class Dav:
     def __init__(self, url, folder, user, password):
-        parts = urllib.parse.urlsplit(url)
-        local = parts.hostname in ("127.0.0.1", "localhost")
-        if parts.scheme != "https" and not local:
-            raise Problem("the WebDAV address must start with https://")
-        self.tls = tls_context() if parts.scheme == "https" else None
-        self.host, self.port = parts.hostname, parts.port
-        segments = [s for s in (parts.path + "/" + folder).split("/") if s]
+        self.parts = split_url(url, "WebDAV")
+        self.tls = tls_context() if self.parts.scheme == "https" else None
+        segments = [s for s in (self.parts.path + "/" + folder).split("/") if s]
         self.base = "".join("/" + urllib.parse.quote(s) for s in segments) + "/"
-        token = base64.b64encode(f"{user}:{password}".encode()).decode()
-        self.auth = f"Basic {token}"
+        self.auth = basic_auth(user, password)
 
     def request(self, method, name="", body=None, headers=None):
-        if self.tls:
-            conn = http.client.HTTPSConnection(self.host, self.port, timeout=TIMEOUT,
-                                               context=self.tls)
-        else:                                       # only a test server on this computer
-            conn = http.client.HTTPConnection(self.host, self.port, timeout=TIMEOUT)
-        try:
-            conn.request(method, self.base + urllib.parse.quote(name), body=body,
-                         headers={"Authorization": self.auth, "User-Agent": "synkdb",
-                                  **(headers or {})})
-            response = conn.getresponse()
-            data = response.read()
-            status = response.status
-        except ssl.SSLCertVerificationError as e:
-            raise Problem(f"Koofr's certificate could not be verified: {e.verify_message}")
-        except ssl.SSLError as e:
-            if "PROTOCOL_VERSION" in (e.reason or ""):
-                raise Problem("Koofr did not offer TLS 1.3, so nothing was sent")
-            raise Offline(f"{method} {name or 'folder'}: {e}")
-        except (OSError, http.client.HTTPException) as e:
-            raise Offline(f"{method} {name or 'folder'}: {e or type(e).__name__}")
-        finally:
-            conn.close()
+        status, data = send("Koofr", self.tls, self.parts, method,
+                            self.base + urllib.parse.quote(name),
+                            {"Authorization": self.auth, **(headers or {})}, body, name or "folder")
         if status in (401, 403):
             raise Problem("Koofr refused the login; run `synkdb setup` again")
-        if status == 429 or status >= 500:
-            raise Offline(f"Koofr answered {status}")
         return status, data
 
     def list(self):
@@ -318,9 +348,140 @@ class Dav:
             raise Problem(f"Koofr answered {status} when uploading {name}")
 
 
+# --- Backblaze B2 ----------------------------------------------------------
+
+class B2:
+    """Uploads to the one bucket the application key is limited to."""
+
+    def __init__(self, key_id, key):
+        parts = split_url(B2_URL, "Backblaze")
+        self.tls = tls_context() if parts.scheme == "https" else None
+        info = self.call(parts, "b2_authorize_account", basic_auth(key_id, key))
+        try:
+            self.token = info["authorizationToken"]
+            storage = info["apiInfo"]["storageApi"]
+            self.api = split_url(storage["apiUrl"], "Backblaze")
+            allowed = storage["allowed"]
+            buckets = allowed["buckets"] or []
+            self.capabilities = allowed["capabilities"]
+            self.prefix = allowed.get("namePrefix") or ""
+            if len(buckets) != 1:
+                raise Problem("the Backblaze key must be limited to one bucket; create a new key")
+            self.bucket, self.bucket_name = buckets[0]["id"], buckets[0].get("name")
+        except (KeyError, TypeError):
+            raise Offline("Backblaze sent an unreadable answer")
+        if "writeFiles" not in self.capabilities:
+            raise Problem("the Backblaze key is not allowed to upload; create a new key")
+
+    def call(self, parts, name, auth, query=""):
+        status, data = send("Backblaze", self.tls, parts, "GET", f"/b2api/v4/{name}{query}",
+                            {"Authorization": auth}, what=name)
+        return self.answer(status, data, name)
+
+    @staticmethod
+    def answer(status, data, what):
+        try:
+            info = json.loads(data)
+        except ValueError:
+            info = None
+        code = info.get("code") if isinstance(info, dict) else None
+        if status == 401 and code == "expired_auth_token":
+            raise Offline("the Backblaze session ran out")
+        if status == 401:
+            raise Problem("Backblaze refused the key; run `synkdb backblaze` again")
+        if status != 200:
+            raise Problem(f"Backblaze answered {status} ({code or 'no reason given'}) to {what}")
+        if not isinstance(info, dict):
+            raise Offline("Backblaze sent an unreadable answer")
+        return info
+
+    def upload_target(self):
+        info = self.call(self.api, "b2_get_upload_url", self.token,
+                         "?bucketId=" + urllib.parse.quote(self.bucket, safe=""))
+        try:
+            return split_url(info["uploadUrl"], "Backblaze"), info["authorizationToken"]
+        except KeyError:
+            raise Offline("Backblaze sent an unreadable answer")
+
+    def put(self, name, data):
+        parts, token = self.upload_target()
+        target = parts.path + (f"?{parts.query}" if parts.query else "")
+        digest = hashlib.sha1(data).hexdigest()     # Backblaze checks the upload against this
+        status, answer = send("Backblaze", self.tls, parts, "POST", target, {
+            "Authorization": token, "X-Bz-File-Name": urllib.parse.quote(self.prefix + name),
+            "Content-Type": "application/octet-stream", "X-Bz-Content-Sha1": digest},
+            data, name)
+        if self.answer(status, answer, f"uploading {name}").get("contentSha1") != digest:
+            raise Offline(f"{name}: the upload to Backblaze could not be confirmed")
+
+
+def b2_settings(cfg):
+    """(key ID, age public key), or None if Backblaze is not used."""
+    b2 = cfg.get("b2")
+    if b2 is None:
+        return None
+    if not isinstance(b2, dict) or not all(isinstance(b2.get(k), str) and b2[k]
+                                           for k in ("key_id", "recipient")):
+        raise Problem(f"the b2 part of {CONFIG} is incomplete; run `synkdb backblaze`")
+    return b2["key_id"], b2["recipient"]
+
+
+def encrypt(data, recipient):
+    if not recipient.startswith("age1"):            # also keeps it from being read as an option
+        raise Problem("the age public key must start with age1")
+    try:
+        out = subprocess.run(["age", "--encrypt", "--recipient", recipient], input=data,
+                             capture_output=True, timeout=60)
+    except FileNotFoundError:
+        raise Problem("age is not installed; see the README")
+    except subprocess.TimeoutExpired:
+        raise Problem("age did not finish")
+    if out.returncode or not out.stdout.startswith(b"age-encryption.org/v1\n"):
+        error = out.stderr.decode(errors="replace")
+        if recipient.startswith("age1pq1") and ("age-plugin-pq" in error or "unknown" in error):
+            raise Problem("this version of age needs age-plugin-pq for post-quantum keys; "
+                          "see the README")
+        raise Problem(f"age could not encrypt: {(error.strip().splitlines() or ['no output'])[0]}")
+    return out.stdout
+
+
+def b2_mark(digest, settings):
+    """Recorded after an upload; a new key or bucket makes everything upload again."""
+    return sha("|".join((digest, *settings)).encode())
+
+
+def b2_pass(cfg, state):
+    """Upload vaults that changed since their last backup. Koofr problems don't matter here."""
+    try:
+        settings = b2_settings(cfg)
+        if settings is None:
+            return
+        try:
+            local = local_vaults()
+        except Problem:
+            return                                  # the sync reports this one
+        b2 = None
+        for key, name in local.items():
+            data = (VAULTS / name).read_bytes()
+            mark = b2_mark(sha(data), settings)
+            if state["b2"].get(key) == mark or check_vault(data):
+                continue                            # the sync reports damaged vaults
+            sealed = encrypt(data, settings[1])
+            b2 = b2 or B2(settings[0], read_password(settings[0], "synkdb backblaze"))
+            b2.put(unicodedata.normalize("NFC", name) + ".age", sealed)
+            state["b2"][key] = mark
+            save_state(state)
+            log(f"{name}: backed up to Backblaze")
+        state["notified"].pop("b2", None)
+    except Offline as e:
+        log(f"Backblaze can't be reached, will try again: {e}")
+    except (Problem, OSError) as e:
+        report(state, "b2", f"Backblaze backup: {e}")
+
+
 # --- password store and notifications --------------------------------------
 
-def read_password(user):
+def read_password(user, command="synkdb setup"):
     cmd = (["security", "find-generic-password", "-s", SERVICE, "-a", user, "-w"] if MAC else
            ["secret-tool", "lookup", "service", SERVICE, "account", user])
     try:
@@ -331,21 +492,23 @@ def read_password(user):
         raise Problem("the keyring did not answer; is it unlocked?")
     password = out.stdout.rstrip("\n")
     if out.returncode or not password:
-        raise Problem("no app password in the keyring; run `synkdb setup`")
+        raise Problem(f"no password for {user} in the keyring; run `{command}`")
     return password
 
 
-def store_password(user):
+def store_password(user, service="Koofr", what="app password"):
+    label = f"synkdb ({service})"
     if MAC:
         # `security` asks for it itself, so it never appears in the process list.
-        print("Paste the Koofr app password when asked (nothing is shown as you type).")
+        print(f"Paste the {service} {what} when asked (nothing is shown as you type).")
         subprocess.run(["security", "add-generic-password", "-U", "-s", SERVICE, "-a", user,
-                        "-l", "synkdb (Koofr)", "-w"], check=True)
+                        "-l", label, "-w"], check=True)
         return
     if not shutil.which("secret-tool"):
-        raise Problem("secret-tool is missing; on Fedora run: sudo dnf install libsecret")
-    password = getpass.getpass("Koofr app password: ").strip()
-    subprocess.run(["secret-tool", "store", "--label", "synkdb (Koofr)",
+        raise Problem("secret-tool is missing; install libsecret (Fedora) or "
+                      "libsecret-tools (Debian)")
+    password = getpass.getpass(f"{service} {what}: ").strip()
+    subprocess.run(["secret-tool", "store", "--label", label,
                     "service", SERVICE, "account", user],
                    input=password, text=True, check=True)
 
@@ -442,8 +605,15 @@ def sync_one(dav, state, key, local_name, remote_name, version):
             return                                  # vanished just now; look again next run
         remote_sha = sha(remote)
         wrong = check_vault(remote)
-        if wrong and known and known.get("uploading") == local_sha:
+        sent = known.get("uploading") if known else None
+        if sent and sent == remote_sha:             # it did arrive; only the answer was lost
+            base = remote_sha
+            known = {**known, "sha": base}
+        if sent and (wrong == "cut off" or len(remote) < 12):
             log(f"{name}: finishing an interrupted upload")
+            backup(name, remote, "koofr")
+            vaults[key] = {**known, "uploading": local_sha}
+            save_state(state)
             dav.put(remote_name, local)
             back = dav.get(remote_name)
             if back is None or sha(back) != local_sha:
@@ -500,8 +670,9 @@ def sync_pass(state):
 def cmd_sync():
     with locked(wait=False):
         time.sleep(SETTLE_SECONDS)
-        state = load_state()
+        state, cfg = load_state(), {}
         try:
+            cfg = load_config()
             for _ in range(3):                      # catch saves made while we were busy
                 before = fingerprints() if VAULTS.is_dir() else {}
                 sync_pass(state)
@@ -513,11 +684,13 @@ def cmd_sync():
         except Problem as e:
             report(state, "", str(e))
         save_state(state)
+        b2_pass(cfg, state)
+        save_state(state)
 
 
 def cmd_status():
     state = load_state()
-    dav = connect()
+    dav, b2 = connect(), b2_settings(load_config())
     local, remote = local_vaults(), dav.list()
     keys = sorted(set(local) | set(remote))
     if not keys:
@@ -540,6 +713,9 @@ def cmd_status():
             text = "changed on Koofr, will be downloaded"
         else:
             text = f"changed on both sides, run: synkdb merge {name}"
+        if b2 and here:
+            done = state["b2"].get(key) == b2_mark(here, b2)
+            text += "; on Backblaze" if done else "; not yet on Backblaze"
         print(f"{name}: {text}")
     print(f"Backups: {backup_settings(load_config())[0]}")
 
@@ -747,6 +923,42 @@ def cmd_setup(service):
     print("Background job installed. Check it with: synkdb status")
 
 
+def cmd_backblaze(off):
+    cfg = load_config()
+    if off:
+        if cfg.pop("b2", None) is None:
+            raise Problem("Backblaze backups are not turned on")
+        write_atomic(CONFIG, json.dumps(cfg, indent=2).encode())
+        print("Backblaze backups are off. What is already there stays there.")
+        return
+    old = cfg.get("b2") if isinstance(cfg.get("b2"), dict) else {}
+
+    def ask(question, default):
+        shown = default if len(default) < 40 else default[:20] + "..."
+        return input(f"{question} [{shown}]: " if default else f"{question}: ").strip() or default
+
+    recipient = ask("age public key (age1...)", old.get("recipient", ""))
+    if recipient.upper().startswith("AGE-SECRET-KEY"):
+        raise Problem("that is the private key, which must not be on this computer; "
+                      "paste the public one, which starts with age1")
+    encrypt(b"test", recipient)
+    key_id = ask("Backblaze keyID", old.get("key_id", ""))
+    if not key_id:
+        raise Problem("a Backblaze keyID is needed")
+    store_password(key_id, "Backblaze", "applicationKey")
+    try:
+        b2 = B2(key_id, read_password(key_id, "synkdb backblaze"))
+        b2.upload_target()
+    except Offline as e:
+        raise Problem(f"could not reach Backblaze: {e}")
+    cfg["b2"] = {"key_id": key_id, "recipient": recipient}
+    write_atomic(CONFIG, json.dumps(cfg, indent=2).encode())
+    print(f"Backups will go to the bucket {b2.bucket_name or b2.bucket} from the next sync on.")
+    if "deleteFiles" in b2.capabilities:
+        print("Note: this key can also delete backups. "
+              "The README shows how to make one that can't.")
+
+
 def main():
     args = sys.argv[1:]
     command, rest = (args[0], args[1:]) if args else ("help", [])
@@ -761,6 +973,8 @@ def main():
             cmd_merge(rest[0], rest[2:])
         elif command == "forget" and len(rest) == 1:
             cmd_forget(rest[0])
+        elif command == "backblaze" and rest in ([], ["off"]):
+            cmd_backblaze(bool(rest))
         elif command == "uninstall" and not rest:
             cmd_uninstall()
         else:

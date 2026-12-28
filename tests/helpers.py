@@ -8,14 +8,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import b2_server
 import dav_server
 
 SCRIPT = Path(__file__).resolve().parent.parent / "synkdb"
+AGE_HEADER = b"age-encryption.org/v1\n"
 STUB = """#!/bin/sh
+case "$*" in *"$TEST_B2_KEY_ID"*) TEST_PASSWORD_FILE="$TEST_B2_KEY_FILE" ;; esac
 case "$(basename "$0") $1" in
   "secret-tool store") cat > "$TEST_PASSWORD_FILE" ;;
   "secret-tool lookup"|"security find-generic-password") cat "$TEST_PASSWORD_FILE" ;;
   "security add-generic-password") ;;
+  "age --encrypt") echo "age-encryption.org/v1"; cat ;;
   *) for last; do :; done; echo "$*" >> "$TEST_NOTES_FILE" ;;
 esac
 """
@@ -38,15 +42,18 @@ class Computer:
         self.state = self.home / ".local/state/synkdb"
         self.password = self.home / "password"
         self.password.write_text(dav_server.PASSWORD)
+        self.b2_key = self.home / "b2-key"
         self.notes_file = self.home / "notes"
         bin_dir = self.home / "bin"
         bin_dir.mkdir()
-        for tool in ("secret-tool", "security", "notify-send", "osascript"):
+        for tool in ("secret-tool", "security", "notify-send", "osascript", "age"):
             (bin_dir / tool).write_text(STUB)
             (bin_dir / tool).chmod(0o755)
         self.env = {**os.environ, "HOME": str(self.home),
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                     "TEST_PASSWORD_FILE": str(self.password),
+                    "TEST_B2_KEY_ID": b2_server.KEY_ID,
+                    "TEST_B2_KEY_FILE": str(self.b2_key),
                     "TEST_NOTES_FILE": str(self.notes_file),
                     "SYNKDB_SETTLE": "0", "QT_QPA_PLATFORM": "offscreen"}
         self.configure(url=server.url)

@@ -143,6 +143,70 @@ class Syncing(SyncTest):
             self.va.write_bytes(fake_vault("one"))
             self.a.sync()
 
+    def test_edit_after_an_interrupted_upload_is_not_a_conflict(self):
+        def cut_off(method, name, body):
+            if method == "PUT":
+                self.server.fault = None
+                self.server.files[name] = body[:len(body) // 2]
+                return "drop"
+
+        def lose_the_answer(method, name, body):
+            if method == "PUT":
+                self.server.fault = None
+                self.server.files[name] = body
+                return "drop"
+
+        for number, fault in enumerate((cut_off, lose_the_answer)):
+            with self.subTest(fault.__name__):
+                self.server.fault = fault
+                self.va.write_bytes(fake_vault(f"sent {number}"))
+                self.a.sync()
+                self.va.write_bytes(fake_vault(f"newer {number}"))
+                self.a.sync()
+                self.assertEqual(self.remote(), fake_vault(f"newer {number}"))
+                self.assertEqual(self.a.notes(), [])
+
+    def test_undo_after_an_unconfirmed_upload_is_kept(self):
+        def lose_the_answer(method, name, body):
+            if method == "PUT":
+                self.server.fault = None
+                self.server.files[name] = body
+                return "drop"
+
+        self.server.fault = lose_the_answer
+        self.va.write_bytes(fake_vault("two"))
+        self.a.sync()
+        self.va.write_bytes(fake_vault("one"))
+        self.a.sync()
+        self.assertEqual(self.va.read_bytes(), fake_vault("one"))
+        self.assertEqual(self.remote(), fake_vault("one"))
+
+    def test_old_format_on_koofr_is_never_replaced_as_an_interrupted_upload(self):
+        old = fake_vault("old")[:10] + b"\x03\x00" + fake_vault("old")[12:]
+
+        def drop(method, name, body):
+            if method == "PUT":
+                self.server.fault = None
+                self.server.files[name] = old
+                return "drop"
+
+        self.server.fault = drop
+        self.va.write_bytes(fake_vault("two"))
+        self.a.sync()
+        self.assertIn("KDBX 4", self.a.sync())
+        self.assertEqual(self.remote(), old)
+
+    def test_damaged_history_is_safe(self):
+        for text in ("", "[]", '{"vaults": 3}'):
+            with self.subTest(text):
+                (self.a.state / "state.json").write_text(text)
+                self.assertIn("damaged", self.a.sync())
+                self.assertEqual(self.a.sync(), "")
+        (self.a.state / "state.json").write_text("")
+        self.va.write_bytes(fake_vault("two"))
+        self.assertIn("both here and on Koofr", self.a.sync())
+        self.assertEqual(self.remote(), fake_vault("one"))
+
     def test_change_on_koofr_just_before_an_upload_is_kept(self):
         self.a.sync()
         self.va.write_bytes(fake_vault("ours"))
